@@ -23,8 +23,10 @@ MODEL = "IQ Battery (Cloud RBD Control)"
 
 # Entity names
 SWITCH_RBD_NAME = "Restrict Battery Discharge"
+SWITCH_CFG_NAME = "Charge From Grid"
 SENSOR_SESSION_NAME = "Enlighten Session Status"
 BUTTON_RECREATE_NAME = "Recreate RBD Schedule"
+BUTTON_RECREATE_CFG_NAME = "Recreate Charge From Grid Schedule"
 
 # Default schedule settings
 DEFAULT_SCHEDULE_START = "00:00"

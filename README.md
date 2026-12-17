@@ -6,12 +6,14 @@ Controls the **Restrict Battery Discharge (RBD)** master switch on Enphase IQ Ba
 
 ## What it does
 
-Exposes three entities per Enphase site:
+Exposes five entities per Enphase site:
 
 | Entity | Type | Description |
 |---|---|---|
 | `switch.restrict_battery_discharge` | Switch | ON = battery protected (will not discharge), OFF = discharges normally |
 | `button.recreate_rbd_schedule` | Button | Recreates the default 24h schedule if it was accidentally deleted |
+| `switch.charge_from_grid` | Switch | ON = battery may charge from the grid, OFF = no grid charging |
+| `button.recreate_charge_from_grid_schedule` | Button | Creates or replaces the default 24h charge-from-grid schedule |
 | `sensor.enlighten_session_status` | Sensor | OK / ERROR — Enlighten cloud session health |
 
 ---
@@ -45,6 +47,19 @@ The RBD master switch only has an effect **when at least one RBD time schedule e
 If you already have a schedule set up in the Enphase app, you can leave the toggle on (it will replace your existing schedule with an identical all-day one) or turn it off to keep your existing schedule untouched.
 
 If the schedule is ever accidentally deleted from the Enphase app, press the **Recreate RBD Schedule** button entity to restore it instantly.
+
+---
+
+## Charge from grid
+
+`switch.charge_from_grid` works like the RBD switch: one 24h schedule exists permanently and the switch turns it on and off, so an automation can start and stop grid charging at the cheapest moments without creating schedules.
+
+- Turning the switch on creates the default 00:00–23:59 all-days charge-from-grid schedule first if the site has none.
+- Use `button.recreate_charge_from_grid_schedule` to create or replace that schedule yourself. It never turns grid charging on.
+- While the switch is on, the battery charges from the grid at **any price**. Always gate it with an automation (price, state of charge, grid load).
+- Calls used: `POST /schedules/isValid` with `{"scheduleType": "cfg", "forceScheduleOpted": true}`, then `PUT /batterySettings/{battery_id}` with `{"chargeFromGrid": true|false, "acceptedItcDisclaimer": "<time>"}`.
+
+> **Check on your system:** schedules created through the API can show as pending until applied in the Enphase app. If the battery does not charge after turning the switch on, look at the schedule in the app, and enable debug logging for `custom_components.enphase_battery_rbd`.
 
 ---
 

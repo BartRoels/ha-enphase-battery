@@ -8,6 +8,7 @@ the Enphase app uses when you toggle 'Restrict battery discharge'.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -30,6 +31,12 @@ _BROWSER_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/122.0 Safari/537.36"
 )
+
+
+def _iso_now_ms() -> str:
+    """Return the current UTC time as ISO-8601 with milliseconds and a Z suffix."""
+    now = datetime.now(timezone.utc)
+    return now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
 
 
 class EnlightenAuthError(Exception):
@@ -211,8 +218,12 @@ class EnlightenSession:
             "Discovered battery_id=%s user_id=%s", self._battery_id, self._user_id
         )
 
-    async def _refresh_xsrf(self) -> None:
-        """Obtain a fresh BP-XSRF-Token by calling the schedule isValid endpoint."""
+    async def _refresh_xsrf(self, payload: dict | None = None) -> None:
+        """Obtain a fresh BP-XSRF-Token by calling the schedule isValid endpoint.
+
+        The payload defaults to the RBD schedule type. The charge-from-grid
+        flow validates with scheduleType "cfg" instead.
+        """
         session = await self._get_session()
         url = (
             f"{BATTERY_CONFIG_BASE}/battery/sites"
@@ -227,7 +238,7 @@ class EnlightenSession:
             "referer": f"{BATTERY_PROFILE_ORIGIN}/",
         }
         async with session.post(
-            url, json={"scheduleType": "rbd"}, headers=headers
+            url, json=payload or {"scheduleType": "rbd"}, headers=headers
         ) as resp:
             _ = await resp.read()  # consume body
 
@@ -297,6 +308,53 @@ class EnlightenSession:
                 f"batterySettings PUT returned HTTP {resp.status}: {text}"
             )
 
+    async def set_charge_from_grid(self, enabled: bool) -> None:
+        """Allow or disallow charging the battery from the grid.
+
+        POST /schedules/isValid  { "scheduleType": "cfg", "forceScheduleOpted": true }
+        PUT  /batterySettings/{battery_id}?userId={user_id}&source=enho
+        { "chargeFromGrid": true|false, "acceptedItcDisclaimer": "<ISO time>" }
+
+        The setting only charges the battery while a CFG schedule exists
+        (see create_default_cfg_schedule / ensure_cfg_schedule).
+        """
+        await self.ensure_authenticated()
+        if enabled:
+            # Enphase validates the CFG schedule type before accepting the
+            # setting; this also issues a fresh XSRF token for the PUT below.
+            await self._refresh_xsrf(
+                {"scheduleType": "cfg", "forceScheduleOpted": True}
+            )
+        session = await self._get_session()
+
+        url = (
+            f"{BATTERY_CONFIG_BASE}/batterySettings/{self._battery_id}"
+            f"?userId={self._user_id}&source=enho"
+        )
+        payload: dict = {"chargeFromGrid": enabled}
+        if enabled:
+            payload["acceptedItcDisclaimer"] = _iso_now_ms()
+
+        _LOGGER.debug(
+            "PUT batterySettings chargeFromGrid=%s for battery %s",
+            enabled,
+            self._battery_id,
+        )
+
+        async with session.put(
+            url, json=payload, headers=self._rbd_headers()
+        ) as resp:
+            if resp.status == 200:
+                _LOGGER.debug(
+                    "Charge from grid %s successful",
+                    "enabled" if enabled else "disabled",
+                )
+                return
+            text = await resp.text()
+            raise EnlightenApiError(
+                f"batterySettings PUT returned HTTP {resp.status}: {text}"
+            )
+
     def _schedule_headers(self) -> dict[str, str]:
         """Return headers required for the schedule API calls."""
         return {
@@ -310,16 +368,31 @@ class EnlightenSession:
             "user-agent": _BROWSER_UA,
         }
 
-    async def _delete_all_rbd_schedules(self, session: aiohttp.ClientSession) -> None:
-        """Delete all existing RBD schedules to avoid 409 conflicts."""
+    async def _fetch_schedules(self, session: aiohttp.ClientSession) -> dict | None:
+        """Return the site's schedule list, or None if it cannot be read."""
         url = f"{BATTERY_CONFIG_BASE}/battery/sites/{self._battery_id}/schedules"
-        async with session.get(url, headers=self._schedule_headers()) as resp:
-            if resp.status != 200:
-                return
-            data = await resp.json()
+        try:
+            async with session.get(url, headers=self._schedule_headers()) as resp:
+                if resp.status != 200:
+                    _LOGGER.debug("Schedule list returned HTTP %s", resp.status)
+                    return None
+                return await resp.json()
+        except Exception as exc:
+            _LOGGER.debug("Could not fetch schedule list: %s", exc)
+            return None
 
-        rbd_details = (data.get("rbd") or {}).get("details") or []
-        for sched in rbd_details:
+    async def _delete_schedules(self, session: aiohttp.ClientSession, kind: str) -> None:
+        """Delete all existing schedules of one kind ("rbd" or "cfg").
+
+        Avoids 409 conflicts when a fresh schedule is created.
+        """
+        data = await self._fetch_schedules(session)
+        if not data:
+            return
+
+        url = f"{BATTERY_CONFIG_BASE}/battery/sites/{self._battery_id}/schedules"
+        details = (data.get(kind) or {}).get("details") or []
+        for sched in details:
             schedule_id = sched.get("scheduleId")
             if not schedule_id:
                 continue
@@ -331,27 +404,27 @@ class EnlightenSession:
                     headers=self._schedule_headers(),
                 ) as resp:
                     _LOGGER.debug(
-                        "Deleted RBD schedule %s: HTTP %s", schedule_id, resp.status
+                        "Deleted %s schedule %s: HTTP %s",
+                        kind.upper(),
+                        schedule_id,
+                        resp.status,
                     )
             except Exception as exc:
                 _LOGGER.warning("Could not delete schedule %s: %s", schedule_id, exc)
 
-    async def create_default_schedule(self, timezone: str = "UTC") -> None:
-        """Create a default 00:00–23:59 all-days RBD schedule.
+    async def _create_default_schedule(self, kind: str, timezone: str) -> None:
+        """Create a default 00:00–23:59 all-days schedule of one kind.
 
-        Deletes any existing RBD schedules first to avoid 409 conflicts.
-        This is the schedule the RBD master switch acts upon — without at
-        least one schedule the switch has no effect at the hardware level.
+        Deletes existing schedules of that kind first to avoid 409 conflicts.
         """
         await self.ensure_authenticated()
         session = await self._get_session()
 
-        _LOGGER.debug("Creating default RBD schedule (00:00–23:59, all days)")
+        _LOGGER.debug(
+            "Creating default %s schedule (00:00–23:59, all days)", kind.upper()
+        )
 
-        # Clean up existing schedules first
-        await self._delete_all_rbd_schedules(session)
-
-        import asyncio
+        await self._delete_schedules(session, kind)
         await asyncio.sleep(2)
 
         url = f"{BATTERY_CONFIG_BASE}/battery/sites/{self._battery_id}/schedules"
@@ -360,7 +433,7 @@ class EnlightenSession:
             "startTime": "00:00",
             "endTime": "23:59",
             "limit": 100,
-            "scheduleType": "RBD",
+            "scheduleType": kind.upper(),
             "days": [1, 2, 3, 4, 5, 6, 7],
         }
 
@@ -370,53 +443,88 @@ class EnlightenSession:
             if resp.status in (200, 201):
                 data = await resp.json()
                 _LOGGER.debug(
-                    "Default RBD schedule created: %s", data.get("scheduleId")
+                    "Default %s schedule created: %s (status: %s)",
+                    kind.upper(),
+                    data.get("scheduleId"),
+                    data.get("scheduleStatus"),
                 )
             else:
                 text = await resp.text()
                 raise EnlightenApiError(
-                    f"Failed to create default schedule: HTTP {resp.status} — {text}"
+                    f"Failed to create default {kind.upper()} schedule: "
+                    f"HTTP {resp.status} — {text}"
                 )
 
-    async def get_rbd_status(self) -> bool | None:
-        """Return current RBD enabled state, or None if unknown.
+    async def create_default_schedule(self, timezone: str = "UTC") -> None:
+        """Create a default 00:00–23:59 all-days RBD schedule.
 
-        Reads from the battery schedule list. Returns True if the
-        Enlighten UI shows RBD as enabled (active schedule present),
-        False if disabled, or None if the status cannot be determined.
+        This is the schedule the RBD master switch acts upon — without at
+        least one schedule the switch has no effect at the hardware level.
+        """
+        await self._create_default_schedule("rbd", timezone)
+
+    async def create_default_cfg_schedule(self, timezone: str = "UTC") -> None:
+        """Create a default 00:00–23:59 all-days charge-from-grid schedule.
+
+        The Charge From Grid switch only has an effect while a CFG schedule
+        exists. With the switch off, the schedule alone never charges the
+        battery from the grid.
+        """
+        await self._create_default_schedule("cfg", timezone)
+
+    async def ensure_cfg_schedule(self, timezone: str = "UTC") -> None:
+        """Create the default CFG schedule if the site has none."""
+        await self.ensure_authenticated()
+        session = await self._get_session()
+        data = await self._fetch_schedules(session)
+        if data is None:
+            raise EnlightenApiError("Could not read the schedule list")
+        if (data.get("cfg") or {}).get("details"):
+            return
+        await self._create_default_schedule("cfg", timezone)
+
+    async def get_schedule_states(self) -> dict[str, bool | None]:
+        """Return whether an active, enabled schedule exists per kind.
+
+        {"rbd": bool | None, "cfg": bool | None}; None means the schedule
+        list could not be read.
         """
         await self.ensure_authenticated()
         session = await self._get_session()
 
-        url = f"{BATTERY_CONFIG_BASE}/battery/sites/{self._battery_id}/schedules"
-        headers = {
-            "accept": "application/json, text/plain, */*",
-            "e-auth-token": self._jwt or "",
-            "x-xsrf-token": self._xsrf or "",
-            "username": self._user_id or "",
-            "origin": BATTERY_PROFILE_ORIGIN,
-            "referer": f"{BATTERY_PROFILE_ORIGIN}/",
-        }
+        data = await self._fetch_schedules(session)
+        if data is None:
+            return {"rbd": None, "cfg": None}
 
-        try:
-            async with session.get(url, headers=headers) as resp:
-                if resp.status != 200:
-                    _LOGGER.debug("Schedule list returned HTTP %s", resp.status)
-                    return None
-                data = await resp.json()
-        except Exception as exc:
-            _LOGGER.debug("Could not fetch schedule list: %s", exc)
-            return None
+        states: dict[str, bool | None] = {}
+        for kind in ("rbd", "cfg"):
+            details = (data.get(kind) or {}).get("details") or []
+            states[kind] = any(
+                s.get("isEnabled") and s.get("scheduleStatus") == "active"
+                for s in details
+            )
+            if details and not states[kind]:
+                _LOGGER.debug(
+                    "%s schedules present but none active: %s",
+                    kind.upper(),
+                    [
+                        (s.get("isEnabled"), s.get("scheduleStatus"))
+                        for s in details
+                    ],
+                )
+        return states
 
-        # An active, enabled RBD schedule means restriction is on
-        rbd_details = (data.get("rbd") or {}).get("details") or []
-        for sched in rbd_details:
-            if sched.get("isEnabled") and sched.get("scheduleStatus") == "active":
-                return True
+    async def get_rbd_status(self) -> bool | None:
+        """Return current RBD enabled state, or None if unknown.
 
-        # No active RBD schedule found — restriction is off
-        # (could also mean the rbdControl master switch is off)
-        return False
+        True if the Enlighten UI shows RBD as enabled (active schedule
+        present), False if disabled, None if it cannot be determined.
+        """
+        return (await self.get_schedule_states())["rbd"]
+
+    async def get_cfg_status(self) -> bool | None:
+        """Return current charge-from-grid state, or None if unknown."""
+        return (await self.get_schedule_states())["cfg"]
 
     # ── Properties ────────────────────────────────────────────────────────────
 

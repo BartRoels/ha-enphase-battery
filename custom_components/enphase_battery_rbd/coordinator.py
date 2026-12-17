@@ -15,7 +15,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class EnphaseBatteryCoordinator(DataUpdateCoordinator[dict]):
-    """Coordinator that keeps the Enlighten session alive and fetches RBD state."""
+    """Coordinator that keeps the Enlighten session alive and fetches RBD/CFG state."""
 
     def __init__(self, hass: HomeAssistant, session: EnlightenSession) -> None:
         super().__init__(
@@ -31,10 +31,11 @@ class EnphaseBatteryCoordinator(DataUpdateCoordinator[dict]):
         """Refresh the Enlighten session and fetch current RBD state."""
         try:
             await self.session.ensure_authenticated()
-            rbd_status = await self.session.get_rbd_status()
-            self._rbd_enabled = rbd_status
+            states = await self.session.get_schedule_states()
+            self._rbd_enabled = states["rbd"]
             return {
-                "rbd_enabled": rbd_status,
+                "rbd_enabled": states["rbd"],
+                "cfg_enabled": states["cfg"],
                 "session_ok": True,
                 "battery_id": self.session.battery_id,
                 "user_id": self.session.user_id,

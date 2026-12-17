@@ -54,3 +54,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - strings.json: `reauth` section moved inside `config` (top-level `reauth` key not valid in hassfest)
 - Added MIT LICENSE file (required by HACS validation)
 - Added brand icon at `custom_components/enphase_battery_rbd/brand/icon.png` (HACS-expected path)
+
+## [0.3.0] - 2026-12-17
+
+### Added
+- `switch.charge_from_grid` — ON = the battery may charge from the grid (while a charge-from-grid schedule exists), OFF = no grid charging. Turning it on creates the default 24h schedule first if the site has none.
+- `button.recreate_charge_from_grid_schedule` — creates (or replaces) the 00:00–23:59 all-days charge-from-grid (CFG) schedule. It does not turn grid charging on.
+- `EnlightenSession.set_charge_from_grid()`, `create_default_cfg_schedule()`, `ensure_cfg_schedule()` and `get_schedule_states()`.
+
+### Changed
+- Schedule helpers are generalised per schedule kind (RBD/CFG). Deleting or recreating one kind never touches the other.
+- The coordinator reads the schedule list once per update and reports both RBD and CFG state.
+
+### Notes
+- Written from the Enlighten web calls documented by chinedu40/enphase_HA_REST_API (`isValid` with `scheduleType: cfg`, then `batterySettings` with `chargeFromGrid` and `acceptedItcDisclaimer`). Verify on your own system: a schedule created through the API may show as pending until applied in the Enphase app.
+- With the 24h schedule in place, turning the switch on charges the battery from the grid at any price. Gate it with an automation.
