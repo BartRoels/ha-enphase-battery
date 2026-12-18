@@ -66,6 +66,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Schedule helpers are generalised per schedule kind (RBD/CFG). Deleting or recreating one kind never touches the other.
 - The coordinator reads the schedule list once per update and reports both RBD and CFG state.
 
+### Changed (security and wording)
+- The Enlighten email address is no longer written to the debug log.
+- Setup text no longer says credentials are "stored securely"; it states they are saved unencrypted in the config entry.
+- README: added security and privacy, troubleshooting, a charge-from-grid example and an unofficial-use notice.
+
 ### Notes
 - Written from the Enlighten web calls documented by chinedu40/enphase_HA_REST_API (`isValid` with `scheduleType: cfg`, then `batterySettings` with `chargeFromGrid` and `acceptedItcDisclaimer`). Verify on your own system: a schedule created through the API may show as pending until applied in the Enphase app.
 - With the 24h schedule in place, turning the switch on charges the battery from the grid at any price. Gate it with an automation.

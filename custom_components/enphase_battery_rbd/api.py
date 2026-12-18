@@ -123,7 +123,7 @@ class EnlightenSession:
 
     async def login(self) -> None:
         """Perform a full Enlighten login, including ID discovery."""
-        _LOGGER.debug("Performing full Enlighten login for %s", self._email)
+        _LOGGER.debug("Performing full Enlighten login")
         session = await self._get_session()
 
         # Step 1: Get Rails CSRF token

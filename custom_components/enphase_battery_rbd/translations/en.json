@@ -26,7 +26,7 @@
         "data_description": {
           "create_schedule": "Creates a 00:00-23:59 all-days Restrict Battery Discharge schedule. Required for the switch to have any effect. You can recreate it later using the button entity."
         },
-        "description": "Enter your Enphase Enlighten account credentials. These are stored securely in Home Assistant.",
+        "description": "Enter your Enphase Enlighten account credentials. They are saved in this integration's Home Assistant config entry (not encrypted) and used only to sign in to Enphase Enlighten.",
         "title": "Enphase Enlighten Login"
       }
     }
